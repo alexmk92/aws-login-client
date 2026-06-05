@@ -173,6 +173,9 @@ func (s *AWSService) GetSessionToken(profile, mfaCode string) (bool, error) {
 	output, err := cmd.Output()
 
 	if err != nil {
+		if exitError, ok := err.(*exec.ExitError); ok {
+			return false, fmt.Errorf("failed to get AWS session token: %s", string(exitError.Stderr))
+		}
 		return false, fmt.Errorf("failed to get AWS session token: %w", err)
 	}
 
@@ -199,6 +202,9 @@ func (s *AWSService) LoginToECR() error {
 	passwordCmd := exec.Command("aws", "ecr", "get-login-password", "--region", "eu-west-2")
 	password, err := passwordCmd.Output()
 	if err != nil {
+		if exitError, ok := err.(*exec.ExitError); ok {
+			return fmt.Errorf("failed to get ECR login password: %s", string(exitError.Stderr))
+		}
 		return fmt.Errorf("failed to get ECR login password: %w", err)
 	}
 
@@ -235,12 +241,10 @@ func (s *AWSService) AssumeRole(profile string, roleArn string) (bool, error) {
 
 	output, err := cmd.Output()
 
-	// Also check if there's stderr output
-	if exitError, ok := err.(*exec.ExitError); ok {
-		return false, fmt.Errorf("failed to assume role %s: %w", roleArn, exitError)
-	}
-
 	if err != nil {
+		if exitError, ok := err.(*exec.ExitError); ok {
+			return false, fmt.Errorf("failed to assume role %s: %s", roleArn, string(exitError.Stderr))
+		}
 		return false, fmt.Errorf("failed to assume role %s: %w", roleArn, err)
 	}
 
