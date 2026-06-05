@@ -70,6 +70,80 @@ In this setup, the only option from the profile selection prompt would be `prd` 
 aws-login attempt-ecr-login
 ```
 
+## Switching roles
+
+Once you're logged in you can switch identity without re-authenticating — no MFA
+is required.
+
+```bash
+aws-role
+```
+
+At login, your **base session** (the profile you logged in with, e.g. `prd`) is
+captured and stored securely so it can be reused later. `aws-role` then lets you
+switch between:
+
+- your **base login profile** (switching to it restores those credentials), and
+- any profile with an `assumable_role_id`.
+
+Roles are always assumed **from the base session**, not from whichever role is
+currently active — so switching works in both directions (`prd → int → prd`) and
+doesn't rely on brittle role chaining.
+
+The set of targets is the above, minus the identity you're currently in:
+
+- **0 others** → nothing to do, it tells you and exits.
+- **1 other** → toggles straight into it.
+- **2+ others** → prompts you to choose.
+
+**Where the base session is stored:** on macOS it's kept in the login Keychain
+(item `aws-login` / `base-session`). On other platforms it falls back to an
+owner-only (`0600`) file at `~/.aws/.aws-login-session.json`. Either way it holds
+a temporary STS session token (≈24h), not your static access keys; once it
+expires, `aws-role` will fail and you just run `aws-login` again to refresh it.
+
+## Resuming sessions in new tabs
+
+New terminal tabs start without your AWS environment variables. Rather than
+forcing another MFA login, `awslogin --restore-session` resumes the
+**last-active** identity (the base login or whichever role you last switched
+into) from the securely stored session — no MFA required. It prefers the active
+session and falls back to the base login if the active one has expired; if both
+are gone it exits quietly so a fresh shell stays silent.
+
+Add this to your `~/.zshrc` so every new tab picks up your session automatically
+(it only runs when the shell doesn't already have one):
+
+```bash
+if [ -z "$AWS_SESSION_TOKEN" ] && command -v awslogin >/dev/null 2>&1; then
+    awslogin --restore-session >/dev/null 2>&1
+    if [ -f "/tmp/aws-session.json" ]; then
+        export AWS_PROFILE=$(jq -r '.ProfileName' /tmp/aws-session.json)
+        export AWS_ACCESS_KEY_ID=$(jq -r '.AccessKeyId' /tmp/aws-session.json)
+        export AWS_SECRET_ACCESS_KEY=$(jq -r '.SecretAccessKey' /tmp/aws-session.json)
+        export AWS_SESSION_TOKEN=$(jq -r '.SessionToken' /tmp/aws-session.json)
+        rm /tmp/aws-session.json
+    fi
+fi
+```
+
+Add it to your `~/.zshrc` alongside `aws-login`. An ECR login is always attempted
+after switching and skipped silently if ECR isn't reachable:
+
+```bash
+aws-role() {
+    awslogin --switch-role
+
+    if [ -f "/tmp/aws-session.json" ]; then
+        export AWS_PROFILE=$(jq -r '.ProfileName' /tmp/aws-session.json)
+        export AWS_ACCESS_KEY_ID=$(jq -r '.AccessKeyId' /tmp/aws-session.json)
+        export AWS_SECRET_ACCESS_KEY=$(jq -r '.SecretAccessKey' /tmp/aws-session.json)
+        export AWS_SESSION_TOKEN=$(jq -r '.SessionToken' /tmp/aws-session.json)
+        rm /tmp/aws-session.json
+    fi
+}
+```
+
 ## Development
 Use an alternate script
 

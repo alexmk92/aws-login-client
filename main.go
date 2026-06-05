@@ -19,6 +19,57 @@ func main() {
 	log.SetReportTimestamp(false)
 	log.SetPrefix("j&j-aws-login")
 
+	// Parse args. We support a dedicated "switch-role" command for the aws-role
+	// flow, while preserving the legacy behaviour where any other argument
+	// (e.g. attempt-ecr-login) signals that we should try to log in to ECR.
+	switchRole := false
+	restoreSession := false
+	attemptECRLogin := false
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--switch-role", "switch-role":
+			switchRole = true
+		case "--restore-session", "restore-session":
+			restoreSession = true
+		default:
+			attemptECRLogin = true
+		}
+	}
+
+	// Switching role always attempts an ECR login (it's a no-op / silent skip if
+	// ECR isn't reachable), so the flag is irrelevant in that flow.
+	if switchRole {
+		attemptECRLogin = true
+	}
+
+	// Create the core AWS service to be consumed by the UI manager
+	awsService := core.NewAWSService(attemptECRLogin)
+
+	// Non-interactive resume for new terminal tabs: restore the last-active
+	// session (falling back to the base login) and write it to /tmp for the
+	// shell hook to source. No MFA, no UI - and on failure we exit quietly
+	// (non-zero, no output) so a fresh shell without a session stays silent.
+	if restoreSession {
+		if _, err := awsService.RestoreActiveSession(); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+
+	// The aws-role flow reuses the credentials of the session you're already
+	// logged into to assume a different role, so it needs no auth driver.
+	if switchRole {
+		manager := ui.StartRoleSwitch(awsService)
+		p := tea.NewProgram(manager)
+		if _, err := p.Run(); err != nil {
+			log.Fatal("Error switching AWS role", "error", err)
+		}
+		if out := manager.FinalOutput(); out != "" {
+			fmt.Println(out)
+		}
+		return
+	}
+
 	// Default to unknown driver, this means the UI layer will prompt the user to select a driver
 	// unless the AWS_LOGIN_AUTH_DRIVER environment variable is set, at which point it will be
 	var authDriverName auth_drivers.AuthDriverName = auth_drivers.AuthDriverUnknown
@@ -31,13 +82,6 @@ func main() {
 			authDriverName = driver
 		}
 	}
-
-	// Arg1 is the command name, arg 2 is our flag to determine
-	// if we should attempt to login to ECR or not
-	attemptECRLogin := len(os.Args) >= 2
-
-	// Create the core AWS service to be consumed by the UI manager
-	awsService := core.NewAWSService(attemptECRLogin)
 
 	// Create the UI manager for tea to consume: https://github.com/charmbracelet/bubbletea
 	uiManager := ui.Start(awsService, authDriverName)

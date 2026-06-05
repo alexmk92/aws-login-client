@@ -7,8 +7,17 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/alexmk92/aws-login/core/types"
+)
+
+// Secret store account keys. The base session is the master MFA login (≈24h);
+// the active session is whatever identity is currently in use (a base restore or
+// an assumed role, ≈1h) and is what new terminal tabs resume into.
+const (
+	baseSessionKey   = "base-session"
+	activeSessionKey = "active-session"
 )
 
 // AWSService handles all AWS-related operations
@@ -181,6 +190,12 @@ func (s *AWSService) GetSessionToken(profile, mfaCode string) (bool, error) {
 		return false, fmt.Errorf("failed to parse STS response: %w", err)
 	}
 
+	// Remember this as the base session so aws-role can later assume roles from
+	// it (or restore it) without forcing another MFA login.
+	if err := s.persistBaseSession(profile, &stsResponse.Credentials); err != nil {
+		return false, fmt.Errorf("failed to persist base session: %w", err)
+	}
+
 	return s.persistCredentials(&stsResponse.Credentials, profile)
 }
 
@@ -206,10 +221,14 @@ func (s *AWSService) LoginToECR() error {
 	// user is required to specify the full RoleARN for the assumable role if we're using that instead.
 	accountID := credentials.AccountID
 	if accountID == "" {
-		accountID = credentials.AssumableRoleID
-		// Role ARN = arn:aws:iam::ACCOUNT:role/ROLE_NAME
-		// we want to extract the ACCOUNT ID
-		accountID = strings.Split(accountID, ":")[4]
+		// Role ARN = arn:aws:iam::ACCOUNT:role/ROLE_NAME, the account is field 4.
+		// If neither is set (e.g. a base profile) we can't target ECR - bail out
+		// with an error so the caller can skip it rather than panicking.
+		parts := strings.Split(credentials.AssumableRoleID, ":")
+		if len(parts) < 5 {
+			return fmt.Errorf("cannot determine ECR account id for profile %q", credentials.ProfileName)
+		}
+		accountID = parts[4]
 	}
 
 	// Docker login
@@ -224,6 +243,206 @@ func (s *AWSService) LoginToECR() error {
 	}
 
 	return nil
+}
+
+// Session is a stored AWS session blob. It is used both for the master login
+// session captured at aws-login time (the source we assume roles from, and the
+// identity we restore when switching "back") and for the active session that new
+// terminal tabs resume into.
+type Session struct {
+	Profile         string `json:"Profile"`
+	AccessKeyId     string `json:"AccessKeyId"`
+	SecretAccessKey string `json:"SecretAccessKey"`
+	SessionToken    string `json:"SessionToken"`
+	Expiration      string `json:"Expiration"`
+}
+
+func (b *Session) credentials() types.Credentials {
+	return types.Credentials{
+		AccessKeyId:     b.AccessKeyId,
+		SecretAccessKey: b.SecretAccessKey,
+		SessionToken:    b.SessionToken,
+		Expiration:      b.Expiration,
+		Profile:         b.Profile,
+	}
+}
+
+// expired reports whether the session's STS expiration has passed. A session
+// with an unparseable or empty expiration is treated as expired so callers fall
+// back to a fresh source rather than handing out dead credentials.
+func (b *Session) expired() bool {
+	if b.Expiration == "" {
+		return true
+	}
+	t, err := time.Parse(time.RFC3339, b.Expiration)
+	if err != nil {
+		return true
+	}
+	return time.Now().After(t)
+}
+
+// SwitchTarget is an identity aws-role can switch into. A target with an empty
+// RoleArn is the base login profile itself (restore, no assume-role needed).
+type SwitchTarget struct {
+	Profile string
+	RoleArn string
+}
+
+func saveSession(account, profile string, c *types.Credentials) error {
+	blob := Session{
+		Profile:         profile,
+		AccessKeyId:     c.AccessKeyId,
+		SecretAccessKey: c.SecretAccessKey,
+		SessionToken:    c.SessionToken,
+		Expiration:      c.Expiration,
+	}
+	data, err := json.Marshal(blob)
+	if err != nil {
+		return err
+	}
+	return newSecretStore().save(account, string(data))
+}
+
+func loadSession(account string) (*Session, error) {
+	raw, err := newSecretStore().load(account)
+	if err != nil {
+		return nil, err
+	}
+	var blob Session
+	if err := json.Unmarshal([]byte(raw), &blob); err != nil {
+		return nil, fmt.Errorf("failed to parse session: %w", err)
+	}
+	return &blob, nil
+}
+
+func (s *AWSService) persistBaseSession(profile string, c *types.Credentials) error {
+	return saveSession(baseSessionKey, profile, c)
+}
+
+// LoadBaseSession reads the stored master login session.
+func (s *AWSService) LoadBaseSession() (*Session, error) {
+	return loadSession(baseSessionKey)
+}
+
+// LoadActiveSession reads the most recently active session (base restore or
+// assumed role) that new terminal tabs resume into.
+func (s *AWSService) LoadActiveSession() (*Session, error) {
+	return loadSession(activeSessionKey)
+}
+
+// GetSwitchTargets returns the identities you can switch to from currentProfile:
+// the base login profile (unless you're already on it) plus every assumable role
+// except the one you're currently in.
+func (s *AWSService) GetSwitchTargets(currentProfile string, base *Session) []SwitchTarget {
+	var targets []SwitchTarget
+
+	if base != nil && base.Profile != "" && base.Profile != currentProfile {
+		targets = append(targets, SwitchTarget{Profile: base.Profile})
+	}
+
+	for _, roleArn := range s.GetAssumableRoles(currentProfile) {
+		targets = append(targets, SwitchTarget{
+			Profile: s.GetAssumedProfileName(roleArn),
+			RoleArn: roleArn,
+		})
+	}
+
+	return targets
+}
+
+// RestoreBaseSession makes the stored base login the active session again.
+func (s *AWSService) RestoreBaseSession() (string, error) {
+	base, err := s.LoadBaseSession()
+	if err != nil {
+		return "", err
+	}
+	creds := base.credentials()
+	if _, err := s.persistCredentials(&creds, base.Profile); err != nil {
+		return "", err
+	}
+	return base.Profile, nil
+}
+
+// RestoreActiveSession makes the last-active identity current again without an
+// MFA prompt - this is what new terminal tabs use. It prefers the active session
+// (the base restore or assumed role you last used) and falls back to the base
+// login if the active one has expired but the base is still valid.
+func (s *AWSService) RestoreActiveSession() (string, error) {
+	active, err := s.LoadActiveSession()
+	if err == nil && !active.expired() {
+		creds := active.credentials()
+		if _, err := s.persistCredentials(&creds, active.Profile); err != nil {
+			return "", err
+		}
+		return active.Profile, nil
+	}
+
+	base, err := s.LoadBaseSession()
+	if err != nil {
+		return "", fmt.Errorf("no valid session to restore (run aws-login first)")
+	}
+	if base.expired() {
+		return "", fmt.Errorf("stored session expired (run aws-login first)")
+	}
+	creds := base.credentials()
+	if _, err := s.persistCredentials(&creds, base.Profile); err != nil {
+		return "", err
+	}
+	return base.Profile, nil
+}
+
+// AssumeRoleAsBase assumes roleArn using the stored base login credentials as the
+// source, rather than whatever role happens to be active. This is what makes
+// switching reliable: trust policies expect the base identity, and it avoids
+// brittle role-chaining off an already-assumed role.
+func (s *AWSService) AssumeRoleAsBase(profile string, roleArn string) (bool, error) {
+	base, err := s.LoadBaseSession()
+	if err != nil {
+		return false, err
+	}
+
+	cmd := exec.Command("aws", "sts", "assume-role",
+		"--role-arn", strings.TrimSpace(roleArn),
+		"--role-session-name", "aws-login-session")
+	cmd.Env = baseEnv(base)
+
+	output, err := cmd.Output()
+	if exitError, ok := err.(*exec.ExitError); ok {
+		return false, fmt.Errorf("failed to assume role %s: %s", roleArn, strings.TrimSpace(string(exitError.Stderr)))
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to assume role %s: %w", roleArn, err)
+	}
+
+	var assumeResponse types.AssumeRoleResponse
+	if err := json.Unmarshal(output, &assumeResponse); err != nil {
+		return false, fmt.Errorf("failed to parse assume-role response: %w", err)
+	}
+
+	return s.persistCredentials(&assumeResponse.Credentials, profile)
+}
+
+// baseEnv returns the current environment with the AWS credential variables
+// replaced by the base login session, so an exec'd aws command authenticates as
+// the base identity regardless of which role is currently active in the shell.
+func baseEnv(base *Session) []string {
+	var env []string
+	for _, e := range os.Environ() {
+		switch {
+		case strings.HasPrefix(e, "AWS_ACCESS_KEY_ID="),
+			strings.HasPrefix(e, "AWS_SECRET_ACCESS_KEY="),
+			strings.HasPrefix(e, "AWS_SESSION_TOKEN="),
+			strings.HasPrefix(e, "AWS_SECURITY_TOKEN="),
+			strings.HasPrefix(e, "AWS_PROFILE="):
+			continue
+		}
+		env = append(env, e)
+	}
+	return append(env,
+		"AWS_ACCESS_KEY_ID="+base.AccessKeyId,
+		"AWS_SECRET_ACCESS_KEY="+base.SecretAccessKey,
+		"AWS_SESSION_TOKEN="+base.SessionToken,
+	)
 }
 
 // AssumeRole assumes a role using the current session credentials
@@ -267,6 +486,12 @@ func (s *AWSService) persistCredentials(credentials *types.Credentials, profile 
 		Profile:         profile,
 		Expiration:      credentials.Expiration,
 	}
+
+	// Remember this as the active session so new terminal tabs can resume the
+	// identity we're switching into (or logging in as) without another MFA prompt.
+	// A failure here shouldn't abort the login - the credentials are still valid
+	// for this shell - so we ignore the error.
+	_ = saveSession(activeSessionKey, profile, credentials)
 
 	// Write the credentials to a JSON file, we don't return credentials
 	// because we don't want other parts of the program to have access to
